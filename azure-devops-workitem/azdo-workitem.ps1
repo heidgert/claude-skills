@@ -11,6 +11,9 @@ param(
     [string]$Project,
     [string]$PatEnvVar,
     [string]$ConfigPath,
+    [string]$Column,
+    [string]$FromColumn = 'review',
+    [string]$ToColumn = 'merged',
     [switch]$DryRun
 )
 
@@ -225,14 +228,170 @@ function Invoke-AzdoAndVerify {
     return $result
 }
 
+function Get-AzdoCurrentIterationPath {
+    param([string]$Org,[string]$Project,[string]$PatEnvVar)
+    $headers = Get-AzdoAuthHeader -PatEnvVar $PatEnvVar
+    $url = "$($Org.TrimEnd('/'))/$([uri]::EscapeDataString($Project))/_apis/work/teamsettings/iterations?`$timeframe=current&api-version=7.1"
+    $current = @((Invoke-RestMethod -Uri $url -Method Get -Headers $headers).value)
+    if ($current.Count -eq 0) {
+        throw "The default team of '$Project' has no current sprint. Pass -Fields @{ 'System.IterationPath' = '...' } or remove defaultIteration from the config."
+    }
+    return $current[0].path
+}
+
+function Add-AzdoDefaultIteration {
+    param([Parameter(Mandatory)] $Config, [hashtable]$Fields, [string]$Org, [string]$Project, [string]$PatEnvVar)
+    $setting = $Config.PSObject.Properties['defaultIteration']
+    if ($null -eq $setting -or -not $setting.Value -or $Fields.ContainsKey('System.IterationPath')) { return $Fields }
+    if ($setting.Value -ne 'current') { throw "Config defaultIteration must be 'current' (got '$($setting.Value)')." }
+    $withIteration = $Fields.Clone()
+    $withIteration['System.IterationPath'] = Get-AzdoCurrentIterationPath -Org $Org -Project $Project -PatEnvVar $PatEnvVar
+    return $withIteration
+}
+
+function Get-AzdoOptional {
+    param($Object, [string]$Name)
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { return $Object.PSObject.Properties[$Name].Value }
+    return $null
+}
+
+function Get-AzdoBoardSetting {
+    param([Parameter(Mandatory)] $Config)
+    $board = Get-AzdoOptional $Config 'board'
+    if (-not $board) { throw "Config has no 'board' section (team, name, columns); it is needed to move cards." }
+    foreach ($key in 'team', 'name') {
+        if (-not (Get-AzdoOptional $board $key)) { throw "Config board.$key is missing." }
+    }
+    return $board
+}
+
+function Resolve-AzdoColumnName {
+    param([Parameter(Mandatory)] $Board, [Parameter(Mandatory)][string]$Column)
+    $alias = Get-AzdoOptional (Get-AzdoOptional $Board 'columns') $Column
+    if ($alias) { return $alias }
+    return $Column
+}
+
+function Invoke-AzdoGet {
+    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$PatEnvVar)
+    return Invoke-RestMethod -Uri $Url -Method Get -Headers (Get-AzdoAuthHeader -PatEnvVar $PatEnvVar)
+}
+
+function Get-AzdoBoardLayout {
+    param([string]$Org, [string]$Project, [Parameter(Mandatory)] $Board, [string]$PatEnvVar)
+    $base = "$($Org.TrimEnd('/'))/$([uri]::EscapeDataString($Project))/$([uri]::EscapeDataString($Board.team))/_apis/work"
+    $layout = Invoke-AzdoGet -Url "$base/boards/$([uri]::EscapeDataString($Board.name))?api-version=7.1" -PatEnvVar $PatEnvVar
+    $areas = Invoke-AzdoGet -Url "$base/teamsettings/teamfieldvalues?api-version=7.1" -PatEnvVar $PatEnvVar
+    return [pscustomobject]@{
+        columnField = $layout.fields.columnField.referenceName
+        columns     = @($layout.columns)
+        areas       = @($areas.values)
+    }
+}
+
+function Get-AzdoColumnTarget {
+    param([Parameter(Mandatory)] $Layout, [Parameter(Mandatory)][string]$ColumnName, [Parameter(Mandatory)][string]$Type)
+    $match = @($Layout.columns | Where-Object { $_.name -eq $ColumnName })
+    if ($match.Count -eq 0) { throw "The board has no column '$ColumnName'. Columns: $(@($Layout.columns | ForEach-Object { $_.name }) -join ', ')." }
+    $state = Get-AzdoOptional $match[0].stateMappings $Type
+    if (-not $state) { throw "Column '$ColumnName' takes no '$Type' items." }
+    return [pscustomobject]@{ column = $match[0].name; state = $state }
+}
+
+function Build-AzdoMovePatch {
+    param([Parameter(Mandatory)] $Target, [Parameter(Mandatory)][string]$ColumnField, [string]$CurrentState, [string]$CurrentColumn)
+    $ops = [System.Collections.Generic.List[object]]::new()
+    if ($CurrentState -ne $Target.state) { $ops.Add([pscustomobject]@{ op = 'add'; path = '/fields/System.State'; value = $Target.state }) }
+    if ($CurrentColumn -ne $Target.column) { $ops.Add([pscustomobject]@{ op = 'add'; path = "/fields/$ColumnField"; value = $Target.column }) }
+    return $ops.ToArray()
+}
+
+function Invoke-AzdoMove {
+    param([string]$Org, [string]$Project, [string]$PatEnvVar, [Parameter(Mandatory)] $Layout, [int]$Id, [string]$ColumnName, [switch]$DryRun)
+    $item = Invoke-AzdoGet -Url "$($Org.TrimEnd('/'))/$([uri]::EscapeDataString($Project))/_apis/wit/workitems/$Id`?api-version=7.1" -PatEnvVar $PatEnvVar
+    $state = $item.fields.'System.State'
+    $current = Get-AzdoOptional $item.fields $Layout.columnField
+    $target = Get-AzdoColumnTarget -Layout $Layout -ColumnName $ColumnName -Type $item.fields.'System.WorkItemType'
+    $patch = @(Build-AzdoMovePatch -Target $target -ColumnField $Layout.columnField -CurrentState $state -CurrentColumn $current)
+    $result = [pscustomobject]@{ id = $Id; from = $current; to = $target.column; state = $target.state; changed = ($patch.Count -gt 0) }
+    if ($patch.Count -eq 0) { return $result }
+
+    $plan = New-AzdoRequestPlan -Action update -Org $Org -Project $Project -Id $Id -Patch $patch
+    if ($DryRun) {
+        Write-Host "DRY RUN — would move $Id from '$current' to '$($target.column)' (state $state -> $($target.state)): $($plan.Json -replace '\s+', ' ')" -ForegroundColor Yellow
+        return $result
+    }
+    try {
+        Invoke-RestMethod -Uri $plan.Url -Method $plan.Method -Body $plan.BodyBytes -ContentType $plan.ContentType -Headers (Get-AzdoAuthHeader -PatEnvVar $PatEnvVar) | Out-Null
+    }
+    catch {
+        $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+        throw "Moving work item $Id to '$($target.column)' failed: $detail"
+    }
+    Write-Host "Work item $Id : '$current' -> '$($target.column)'" -ForegroundColor Green
+    return $result
+}
+
+function Get-AzdoPullRequestIds {
+    param($Relations)
+    return @(@($Relations) | Where-Object { $_ -and $_.url -like 'vstfs:///Git/PullRequestId/*' } |
+        ForEach-Object { [int](([uri]::UnescapeDataString($_.url) -split '/')[-1]) } | Sort-Object -Unique)
+}
+
+function Get-AzdoMergeVerdict {
+    param([string[]]$Statuses = @())
+    $live = @($Statuses | Where-Object { $_ -ne 'abandoned' })
+    if (@($Statuses).Count -eq 0) { return 'no-pr' }
+    if ($live.Count -eq 0) { return 'abandoned' }
+    if (@($live | Where-Object { $_ -ne 'completed' }).Count -gt 0) { return 'waiting' }
+    return 'merged'
+}
+
+function Format-AzdoAreaClause {
+    param([Parameter(Mandatory)][object[]]$Areas)
+    $parts = foreach ($a in $Areas) {
+        $path = $a.value.Replace("'", "''")
+        if ($a.includeChildren) { "[System.AreaPath] UNDER '$path'" } else { "[System.AreaPath] = '$path'" }
+    }
+    return '(' + ($parts -join ' OR ') + ')'
+}
+
+function Invoke-AzdoAdvanceMerged {
+    param([string]$Org, [string]$Project, [string]$PatEnvVar, [Parameter(Mandatory)] $Layout, [string]$From, [string]$To, [switch]$DryRun)
+    $orgTrimmed = $Org.TrimEnd('/')
+    $projEnc = [uri]::EscapeDataString($Project)
+    $wiql = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '$($Project.Replace("'", "''"))' AND [$($Layout.columnField)] = '$($From.Replace("'", "''"))' AND $(Format-AzdoAreaClause -Areas $Layout.areas) ORDER BY [System.Id]"
+    $body = [Text.Encoding]::UTF8.GetBytes((@{ query = $wiql } | ConvertTo-Json))
+    $ids = @((Invoke-RestMethod -Uri "$orgTrimmed/$projEnc/_apis/wit/wiql?api-version=7.1" -Method Post -Body $body -ContentType 'application/json; charset=utf-8' -Headers (Get-AzdoAuthHeader -PatEnvVar $PatEnvVar)).workItems | ForEach-Object { $_.id })
+
+    foreach ($id in $ids) {
+        $item = Invoke-AzdoGet -Url "$orgTrimmed/$projEnc/_apis/wit/workitems/$id`?`$expand=relations&api-version=7.1" -PatEnvVar $PatEnvVar
+        $prs = @(Get-AzdoPullRequestIds -Relations (Get-AzdoOptional $item 'relations'))
+        $statuses = @(foreach ($pr in $prs) { (Invoke-AzdoGet -Url "$orgTrimmed/_apis/git/pullrequests/$pr`?api-version=7.1" -PatEnvVar $PatEnvVar).status })
+        $verdict = Get-AzdoMergeVerdict -Statuses $statuses
+        $moved = $false
+        if ($verdict -eq 'merged') {
+            $moved = (Invoke-AzdoMove -Org $Org -Project $Project -PatEnvVar $PatEnvVar -Layout $Layout -Id $id -ColumnName $To -DryRun:$DryRun).changed
+        }
+        [pscustomobject]@{
+            id      = $id
+            title   = $item.fields.'System.Title'
+            verdict = $verdict
+            prs     = (@(for ($i = 0; $i -lt $prs.Count; $i++) { "$($prs[$i])=$($statuses[$i])" }) -join ' ')
+            moved   = $moved -and -not $DryRun
+        }
+    }
+}
+
 function Invoke-Main {
     param(
         [string]$Action, [int]$Id, [string]$Type, [string]$Title, [string]$Body,
         [hashtable]$Fields = @{}, [string]$AssignedTo, [string]$Org, [string]$Project,
-        [string]$PatEnvVar, [string]$ConfigPath, [switch]$DryRun
+        [string]$PatEnvVar, [string]$ConfigPath, [string]$Column,
+        [string]$FromColumn = 'review', [string]$ToColumn = 'merged', [switch]$DryRun
     )
-    if ($Action -notin @('create','update')) {
-        throw "-Action must be 'create' or 'update' (got '$Action')."
+    if ($Action -notin @('create', 'update', 'move', 'advance-merged')) {
+        throw "-Action must be 'create', 'update', 'move' or 'advance-merged' (got '$Action')."
     }
 
     $cfg = Resolve-AzdoConfig -ConfigPath $ConfigPath
@@ -244,10 +403,23 @@ function Invoke-Main {
     if (-not $Org)     { throw "Org not provided and not in config." }
     if (-not $Project) { throw "Project not provided and not in config." }
 
+    if ($Action -in 'move', 'advance-merged') {
+        $board = Get-AzdoBoardSetting -Config $cfg
+        $layout = Get-AzdoBoardLayout -Org $Org -Project $Project -Board $board -PatEnvVar $PatEnvVar
+        if ($Action -eq 'move') {
+            if (-not $Id) { throw "-Id is required for move." }
+            if (-not $Column) { throw "-Column is required for move (a column name or a key of board.columns)." }
+            return Invoke-AzdoMove -Org $Org -Project $Project -PatEnvVar $PatEnvVar -Layout $layout -Id $Id -ColumnName (Resolve-AzdoColumnName -Board $board -Column $Column) -DryRun:$DryRun
+        }
+        return @(Invoke-AzdoAdvanceMerged -Org $Org -Project $Project -PatEnvVar $PatEnvVar -Layout $layout `
+                -From (Resolve-AzdoColumnName -Board $board -Column $FromColumn) -To (Resolve-AzdoColumnName -Board $board -Column $ToColumn) -DryRun:$DryRun)
+    }
+
     if ($Action -eq 'create') {
         if (-not $Title) { throw "-Title is required for create." }
         if (-not $Type)  { $Type = $cfg.defaultType }
         if (-not $Type)  { throw "-Type not provided and no defaultType in config." }
+        $Fields = Add-AzdoDefaultIteration -Config $cfg -Fields $Fields -Org $Org -Project $Project -PatEnvVar $PatEnvVar
     }
     # Fail fast with a clear message rather than a confusing 404 from .../workitems/0 when
     # an update later needs the id (type lookup, the request URL, the verify re-fetch).
