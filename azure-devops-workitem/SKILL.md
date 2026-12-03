@@ -56,12 +56,37 @@ $script = "$env:USERPROFILE/.claude/skills/azure-devops-workitem/azdo-workitem.p
 & $script -Action update -Id 12345 -Body "..." -Fields @{ "System.State" = "Active" }
 ```
 
+### Board columns (`move`, `advance-merged`)
+
+Needs a `board` section in the config:
+
+```json
+"board": { "team": "Mobilise Kanban", "name": "Stories",
+           "columns": { "doing": "Under utveckling", "review": "Granskning", "merged": "Test" } }
+```
+
+```powershell
+# Move a card: -Column is a key of board.columns or a literal column name
+& $script -Action move -Id 12345 -Column review -DryRun
+# Move every card in 'review' whose linked PRs are all merged (abandoned ones ignored) to 'merged'
+& $script -Action advance-merged -DryRun          # -FromColumn / -ToColumn override the keys
+```
+
+`move` sets `System.State` to the column's state for the item's type **and** the board's own
+column field (`WEF_…_Kanban.Column`, read from the board), because several columns can share
+one state (then only the column field changes). A move to where the card already is sends
+nothing (`changed = false`). `advance-merged` only looks at items in the team's area paths and
+returns one row per card: `id`, `title`, `verdict` (`merged` / `waiting` / `no-pr` /
+`abandoned`), `prs`, `moved`.
+
 ### Parameters
 
 | Parameter | Notes |
 |-----------|-------|
-| `-Action` | `create` or `update`. Required. |
-| `-Id` | Work-item id. Required for `update`. |
+| `-Action` | `create`, `update`, `move` or `advance-merged`. Required. |
+| `-Id` | Work-item id. Required for `update` and `move`. |
+| `-Column` | `move` only: a `board.columns` key or a column name. |
+| `-FromColumn` / `-ToColumn` | `advance-merged` only; default `review` / `merged`. |
 | `-Type` | Work-item type for `create`. Defaults to `defaultType` from config. |
 | `-Title` | Required for `create`. |
 | `-Body` | Body content (HTML or plain text). Routed to the **correct field for the type** (e.g. `ReproSteps` for a Bug) via `bodyFieldByType`. **Do not also set the body field in `-Fields`** — `-Body` wins and warns. |
@@ -73,6 +98,12 @@ $script = "$env:USERPROFILE/.claude/skills/azure-devops-workitem/azdo-workitem.p
 
 ### Behavior notes
 
+- **`"defaultIteration": "current"` in the config** makes `create` put the item in the
+  project default team's current sprint, looked up live (dry runs too). Use it for teams
+  whose board only shows items that are in a sprint, e.g. when *Working with bugs* is set to
+  "managed with tasks": then Bugs only appear on the sprint taskboard. An explicit
+  `System.IterationPath` in `-Fields` wins. `update` never moves an item. Without the key,
+  the iteration is left at the project root, as before.
 - **Empty string means "not provided."** Passing `-Body ""` or `-Title ""` is treated as
   *omitted*, not as "clear this field." Clearing a field to empty is not supported in this
   version.
